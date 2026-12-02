@@ -38,11 +38,22 @@ async def _run(fn, **kwargs: Any) -> dict[str, Any]:
 async def upsert_contact(key: str, first_name: str = "", last_name: str = "", email: str | None = None, phone: str | None = None,
                          category: str | None = None, do_not_call: bool | None = None, do_not_text: bool | None = None,
                          do_not_email: bool | None = None, tags: list[str] | None = None,
-                         fields: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Create or update the contact with external key `key` (matched by key, then e-mail, then phone)."""
+                         fields: dict[str, Any] | None = None, company_key: str | None = None) -> dict[str, Any]:
+    """Create or update the contact with external key `key` (matched by key, then e-mail, then phone); `company_key`
+    makes the company with that key the contact's company."""
     return await _run(ops.upsert_contact, key=key, first_name=first_name, last_name=last_name, email=email, phone=phone,
                       category=category, do_not_call=do_not_call, do_not_text=do_not_text, do_not_email=do_not_email,
-                      tags=tags, fields=fields)
+                      tags=tags, fields=fields, company_key=company_key)
+
+
+@mcp.tool
+async def upsert_company(key: str, name: str, url: str | None = None, email: str | None = None, phone: str | None = None,
+                         description: str | None = None, tags: list[str] | None = None, fields: dict[str, Any] | None = None,
+                         merge_tags: bool = False, adopt_keys: list[str] | None = None) -> dict[str, Any]:
+    """Create or update the company with external key `key` (`url` is its website). When no company has the key, one
+    keyed by any of `adopt_keys` is taken over and given it; `merge_tags` adds the tags to the company's."""
+    return await _run(ops.upsert_company, key=key, name=name, url=url, email=email, phone=phone, description=description,
+                      tags=tags, fields=fields, merge_tags=merge_tags, adopt_keys=adopt_keys)
 
 
 @mcp.tool
@@ -57,12 +68,12 @@ async def upsert_product(sku: str, name: str, list_price: float | None = None, d
 async def upsert_deal(key: str, title: str | None = None, contact_key: str | None = None, stage: str | None = None, amount: float | None = None,
                       closed: bool | None = None, close_date: str | None = None, description: str | None = None,
                       tags: list[str] | None = None, fields: dict[str, Any] | None = None, create: bool = True,
-                      other_contact_keys: list[str] | None = None) -> dict[str, Any]:
+                      other_contact_keys: list[str] | None = None, company_key: str | None = None) -> dict[str, Any]:
     """Create or update the deal with external key `key`, linked to the contact with `contact_key` (and
-    `other_contact_keys`); `create=False` only updates."""
+    `other_contact_keys`) and the company with `company_key`; `create=False` only updates."""
     return await _run(ops.upsert_deal, key=key, title=title, contact_key=contact_key, stage=stage, amount=amount,
                       closed=closed, close_date=close_date, description=description, tags=tags, fields=fields, create=create,
-                      other_contact_keys=other_contact_keys)
+                      other_contact_keys=other_contact_keys, company_key=company_key)
 
 
 @mcp.tool
@@ -108,13 +119,13 @@ async def upsert_event(key: str, title: str, start: str, end: str, calendar: str
 
 @mcp.tool
 async def update_record(record_type: str, key: str, fields: dict[str, Any], soft: bool = False) -> dict[str, Any]:
-    """Set `fields` on the existing record (contact, deal, case, task, …) with external key `key`, nothing else."""
+    """Set `fields` on the existing record (contact, company, deal, case, task, …) with external key `key`, nothing else."""
     return await _run(ops.update_record, record_type=record_type, key=key, fields=fields, soft=soft)
 
 
 @mcp.tool
 async def add_note(record_type: str, key: str, text: str, ref: str | None = None) -> dict[str, Any]:
-    """Add a note to the record (contact, deal, case, task, …) with external key `key`; `ref` makes it idempotent."""
+    """Add a note to the record (contact, company, deal, case, task, …) with external key `key`; `ref` makes it idempotent."""
     return await _run(ops.add_note, record_type=record_type, key=key, text=text, ref=ref)
 
 
@@ -128,12 +139,13 @@ async def sync_notes(record_type: str, key: str, notes: list[dict[str, Any]], so
 @mcp.tool
 async def attach_document(key: str, url: str, title: str, filename: str | None = None, contact_key: str | None = None,
                           deal_key: str | None = None, case_key: str | None = None, task_key: str | None = None,
-                          replace: bool = False, fields: dict[str, Any] | None = None, skip_unavailable: bool = False) -> dict[str, Any]:
-    """Copy the file at `url` (an allowed host) into the CRM as a document linked to the given records; with
-    `skip_unavailable`, a missing or oversized file is skipped."""
+                          replace: bool = False, fields: dict[str, Any] | None = None, skip_unavailable: bool = False,
+                          company_key: str | None = None) -> dict[str, Any]:
+    """Copy the file at `url` (an allowed host) into the CRM as a document linked to the given records, which must all
+    be in the CRM before the file is fetched; with `skip_unavailable`, a missing or oversized file is skipped."""
     return await _run(ops.attach_document, key=key, url=url, title=title, filename=filename, contact_key=contact_key,
                       deal_key=deal_key, case_key=case_key, task_key=task_key, replace=replace, fields=fields,
-                      skip_unavailable=skip_unavailable)
+                      skip_unavailable=skip_unavailable, company_key=company_key)
 
 
 @mcp.tool
@@ -169,9 +181,9 @@ async def search(query: str, record_type: str | None = None, limit: int = 10) ->
 
 @mcp.tool
 async def apply_operations(operations: list[dict[str, Any]]) -> dict[str, Any]:
-    """Run CRM operations in order, each {"op": "upsert_contact" | "upsert_product" | "upsert_deal" | "set_deal_products" |
-    "upsert_case" | "upsert_task" | "upsert_event" | "upsert_call" | "update_record" | "add_note" | "sync_notes" |
-    "attach_document" | "delete_contact", ...arguments};
+    """Run CRM operations in order, each {"op": "upsert_contact" | "upsert_company" | "upsert_product" | "upsert_deal" |
+    "set_deal_products" | "upsert_case" | "upsert_task" | "upsert_event" | "upsert_call" | "update_record" | "add_note" |
+    "sync_notes" | "attach_document" | "delete_contact", ...arguments};
     the first failure stops the batch."""
     return await _run(ops.apply_operations, operations=operations)
 

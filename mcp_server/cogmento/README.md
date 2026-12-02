@@ -1,9 +1,9 @@
 # CogMento CRM tool server
 
 An MCP server (fastmcp, streamable HTTP) with idempotent tools for the CogMento / FreeCRM REST API (`/api/1/`), for
-PinionAI agents: `upsert_contact`, `upsert_product`, `upsert_deal`, `set_deal_products`, `upsert_case`, `upsert_task`,
-`upsert_event`, `upsert_call`, `update_record`, `add_note`, `sync_notes`, `attach_document`, `delete_contact`, `find_record`,
-`search`, `apply_operations`, `apply_schema`.
+PinionAI agents: `upsert_contact`, `upsert_company`, `upsert_product`, `upsert_deal`, `set_deal_products`, `upsert_case`,
+`upsert_task`, `upsert_event`, `upsert_call`, `update_record`, `add_note`, `sync_notes`, `attach_document`,
+`delete_contact`, `find_record`, `search`, `apply_operations`, `apply_schema`.
 
 - **Keys, not ids.** Every record is addressed by the integration's own key in the CRM's `aux_id` field (products by
   `sku`); a write finds the key and creates or updates, so replaying an event changes nothing new. Links (a deal's
@@ -11,8 +11,17 @@ PinionAI agents: `upsert_contact`, `upsert_product`, `upsert_deal`, `set_deal_pr
   (then phone) is taken over, so a visitor who later signs up stays one contact. Notes are idempotent with `ref`;
   `sync_notes` keeps a whole set (a timeline, a conversation) with one read of the record's notes.
 - **Links must exist** by default: a write linked to a key the CRM does not have yet fails, so an event that arrives
-  before its contact or deal is retried. `soft_links` (cases, tasks) leaves such a link out instead; `create=False`
-  (deals, tasks) only updates a record that is already there (closing a review task that was never opened).
+  before its contact, company or deal is retried. `soft_links` (cases, tasks) leaves such a link out instead;
+  `create=False` (deals, tasks) only updates a record that is already there (closing a review task that was never opened).
+- **Companies** (`upsert_company`) are keyed like everything else; only `name` is needed for a new one, and `url` is
+  the website. `adopt_keys` names keys the same company may have been written under before: when no company has the
+  key, the first of them that names one is taken over and given the key (`"adopted": true` in the answer), so a
+  lead's company keyed by its domain becomes the registered agency's instead of a second company. A company that
+  already has the key is never passed over for one to adopt, and nothing is merged: if both exist, both stay.
+  `merge_tags` adds tags instead of replacing them, as on contacts. `company_key` links a company on `upsert_contact`
+  (a contact has one company: the CRM replaces the link each time one is sent, and leaves it alone when none is),
+  `upsert_deal` and `attach_document`. `update_record`, `add_note` and `sync_notes` take `record_type` `company`
+  as they take any other.
 - **Events** (`upsert_event`) are calendar events, keyed like everything else. Two things the CRM does that its API
   description does not say, both handled here: `GET events/` is the calendar (events in a date range, with a filter of
   its own; it answers 500 to a search by key), so an event is found through the events grid, `GET events/query/`; and
@@ -46,10 +55,14 @@ PinionAI agents: `upsert_contact`, `upsert_product`, `upsert_deal`, `set_deal_pr
   sends the caller's `Authorization: Token <key>`; a PinionAI MCP row fills it from an API Key connector with auth
   scheme `Token`.
 - **Documents** are downloaded by `attach_document` from hosts in `COGMENTO_FILE_HOSTS` only (default
-  `127.0.0.1:4000,localhost:4000`), at most 25 MB, and uploaded to the CRM. A document already under its key keeps its
-  file and gets its title and fields (a review status) updated; `skip_unavailable` reports a file that is gone (404) or
-  too large instead of failing the batch.
-- **Retries:** CRM 5xx answers and network errors are retried with backoff; 4xx answers fail the call.
+  `127.0.0.1:4000,localhost:4000`), at most 25 MB, and uploaded to the CRM. Every linked record (contact, deal, case,
+  task, company) is found first, so a document that arrives before its deal fails without the file being fetched. A
+  document already under its key keeps its file and its links and gets its title and fields (a review status) updated;
+  `skip_unavailable` reports a file that is gone (404) or too large instead of failing the batch.
+- **Retries:** CRM 5xx answers and network errors are retried with backoff; 4xx answers fail the call. The upload of
+  a document is the exception: the CRM does not keep keys unique, so a slow upload posted again would leave two
+  documents under one key. It is posted once, with 120 seconds instead of 30, and a failure fails the operation; run
+  again (the event is retried), the operation finds a document the CRM kept after all by its key.
 
 Run it on the loopback (the `pinionai-crm-tools` container uses the Studio image):
 
@@ -58,4 +71,4 @@ python -m mcp_server.cogmento serve  # COGMENTO_HOST=127.0.0.1 COGMENTO_PORT=809
 COGMENTO_BASE_URL=http://127.0.0.1:8002 COGMENTO_TOKEN=... python -m mcp_server.cogmento apply-schema spec.json [--dry-run]
 ```
 
-`apply-schema` adds or edits template fields (custom fields, option lists such as deal stages) and creates named calendars; see City Auto's `deploy/pinion-bootstrap/crm_schema.json` for an example. Tests: `tests/test_cogmento_tools.py`.
+`apply-schema` adds or edits template fields (custom fields, option lists such as deal stages) and creates named calendars; see City Auto's `deploy/pinion-bootstrap/crm_schema.json` for an example. Tests: `tests/test_cogmento_tools.py`, and `tests/test_cogmento_operations.py` (companies, document uploads).
