@@ -969,7 +969,10 @@ class AppState(rx.State):
             # Standard conversational path
             active_lang = self.language or self.locale
             ai_response, ai_file_type = await client.process_user_input(
-                message, sender="user", language=active_lang
+                message,
+                sender="user",
+                language=active_lang,
+                url_params=self.get_url_params(),
             )
             self._refresh_messages()
             await client.update_pinion_session()
@@ -985,7 +988,10 @@ class AppState(rx.State):
             # Keep popping inline structural intents if next_intent chains are nested active
             while client.next_intent:
                 chained_response, chained_file_type = await client.process_user_input(
-                    user_input="", sender="user", language=active_lang
+                    user_input="",
+                    sender="user",
+                    language=active_lang,
+                    url_params=self.get_url_params(),
                 )
                 self._refresh_messages()
                 await client.update_pinion_session()
