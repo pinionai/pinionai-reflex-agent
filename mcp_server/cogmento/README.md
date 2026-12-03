@@ -57,12 +57,15 @@ PinionAI agents: `upsert_contact`, `upsert_company`, `upsert_product`, `upsert_d
 - **Documents** are downloaded by `attach_document` from hosts in `COGMENTO_FILE_HOSTS` only (default
   `127.0.0.1:4000,localhost:4000`), at most 25 MB, and uploaded to the CRM. Every linked record (contact, deal, case,
   task, company) is found first, so a document that arrives before its deal fails without the file being fetched. A
-  document already under its key keeps its file and its links and gets its title and fields (a review status) updated;
-  `skip_unavailable` reports a file that is gone (404) or too large instead of failing the batch.
+  document already under its key keeps its file and its links and gets its title and fields (a review status) updated,
+  unless `replace`: then the new file is stored first and the old document deleted after it, so a failed upload
+  leaves the old one in place. `skip_unavailable` reports a file that is gone (404) or too large instead of failing
+  the batch.
 - **Retries:** CRM 5xx answers and network errors are retried with backoff; 4xx answers fail the call. The upload of
   a document is the exception: the CRM does not keep keys unique, so a slow upload posted again would leave two
   documents under one key. It is posted once, with 120 seconds instead of 30, and a failure fails the operation; run
-  again (the event is retried), the operation finds a document the CRM kept after all by its key.
+  again (the event is retried), the operation finds a document the CRM kept after all by its key. Only an upload
+  that never left (no connection to the CRM was made) is tried again at once.
 
 Run it on the loopback (the `pinionai-crm-tools` container uses the Studio image):
 

@@ -41,8 +41,10 @@ class FakeCrm:
         self.seen = []          # (method, path) of every request, answered or not
         self.sent = []          # (path, body) of every JSON write
         self.uploads = []       # every POST documents/ that arrived: {"fields", "filename", "content_type", "content", "timeout"}
-        self.upload_faults = []  # what the next uploads meet: "refused" (500, nothing kept), "kept" (kept, then 500), "slow" (kept, no answer in time)
+        self.upload_faults = []  # what the next uploads meet: "refused" (500, nothing kept), "kept" (kept, then 500), "slow" (kept, no
+        #                          answer in time), "unreachable" (no connection made: nothing arrives)
         self.fail_next = 0      # answer 503 to this many requests
+        self.delete_faults = 0  # answer 500 to this many deletions, deleting nothing
         self.timeouts = set()   # the read timeout of every request that was not an upload
 
     @property
@@ -90,10 +92,12 @@ class FakeCrm:
         return fields, file
 
     def _upload(self, request):
+        fault = self.upload_faults.pop(0) if self.upload_faults else None
+        if fault == "unreachable":
+            raise httpx.ConnectError("connection refused", request=request)
         fields, (filename, content_type, content) = self._form(request)
         self.uploads.append({"fields": fields, "filename": filename, "content_type": content_type, "content": content,
                              "timeout": request.extensions["timeout"]})
-        fault = self.upload_faults.pop(0) if self.upload_faults else None
         if fault == "refused":
             return httpx.Response(500, text="Server Error (500)")
         rec = {"id": str(uuid.uuid4()), **fields, "original_filename": filename, "type": content_type, "size": len(content)}
@@ -134,6 +138,12 @@ class FakeCrm:
                 rec = self._write(record_type, table[parts[1]], body)
             return self.ok(201, result=rec, report={"valid": list(body)})
         rid = parts[1]
+        if len(parts) == 2 and request.method == "DELETE":
+            if self.delete_faults:
+                self.delete_faults -= 1
+                return httpx.Response(500, text="Server Error (500)")
+            del table[rid]
+            return self.ok()
         if len(parts) == 2 and request.method == "GET":
             return self.ok(results=table[rid])
         if len(parts) == 3 and parts[2] == "notes":
@@ -403,6 +413,39 @@ class Documents(Case):
                 self.assertEqual((again["created"], again["id"]), (False, self.crm.keyed("document", key)[0]["id"]))
                 self.assertEqual((len(self.crm.uploads), len(self.files.requests)), (before[0] + 1, before[1] + 1))
                 self.assertEqual(len(self.crm.keyed("document", key)), 1)
+
+    def test_an_upload_that_never_left_is_tried_again(self):
+        self.records()
+        self.crm.upload_faults = ["unreachable"]  # no connection made: the CRM has nothing of the first post
+        with self.assertLogs("mcp_server.cogmento.client", "WARNING"):
+            self.assertTrue(self.attach()["created"])
+        self.assertEqual((self.crm.seen.count(("POST", "documents")), len(self.crm.uploads)), (2, 1))
+        self.assertEqual(len(self.crm.keyed("document", "bv:file:att_1")), 1)
+        self.sleep.assert_awaited_once()
+
+    def test_a_replaced_document_stays_until_its_new_file_is_stored(self):
+        self.records()
+        old = self.attach()["id"]
+        self.crm.upload_faults = ["refused"]
+        with self.assertRaises(CrmError):
+            self.attach(replace=True)
+        self.assertEqual([d["id"] for d in self.crm.keyed("document", "bv:file:att_1")], [old])  # the old one is still there
+        self.crm.seen.clear()
+        new = self.attach(replace=True)
+        self.assertTrue(new["created"])
+        self.assertEqual([d["id"] for d in self.crm.keyed("document", "bv:file:att_1")], [new["id"]])
+        self.assertEqual([w for w in self.crm.writes], [("POST", "documents"), ("DELETE", f"documents/{old}")])  # stored, then deleted
+
+    def test_a_replace_whose_deletion_failed_is_finished_when_run_again(self):
+        self.records()
+        old = self.attach()["id"]
+        self.crm.delete_faults = 4  # every try of the deletion
+        with self.assertRaises(CrmError):
+            self.attach(replace=True)
+        self.assertEqual(len(self.crm.keyed("document", "bv:file:att_1")), 2)
+        new = self.attach(replace=True)
+        self.assertEqual([d["id"] for d in self.crm.keyed("document", "bv:file:att_1")], [new["id"]])
+        self.assertNotIn(old, self.crm.records["document"])
 
     def test_an_upload_gets_two_minutes_and_every_other_call_the_usual_thirty_seconds(self):
         self.records()

@@ -29,6 +29,8 @@ SEARCH_PATHS = {"event": "events/query/"}
 AI_AGENT_SOURCE = 9  # aux_sources fixture: "AI Agent"
 RETRIES = 4
 UPLOAD_TIMEOUT = 120.0  # a document upload: up to 25 MB in one POST, where every other call gets the client's 30 s
+# failures before a request has left: no connection to the CRM was made, so the CRM has nothing of it
+UNSENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
 
 class CrmError(Exception):
@@ -70,18 +72,19 @@ class CogmentoClient:
     # ----- transport -----
     async def request(self, method: str, path: str, *, retry: bool = True, **kwargs: Any) -> Any:
         """One CRM call. A network failure or a 5xx answer is tried again with backoff, unless `retry` is off: then the
-        request is sent once and its failure raises (a write the CRM may have kept although it did not answer)."""
-        delay, attempts = 0.5, RETRIES if retry else 1
-        for attempt in range(1, attempts + 1):
+        request is sent once and its failure raises (a write the CRM may have kept although it did not answer). Even
+        then a request that never left (UNSENT: no connection was made) is tried again, as the CRM has nothing of it."""
+        delay = 0.5
+        for attempt in range(1, RETRIES + 1):
             try:
                 response = await self._http.request(method, path.lstrip("/"), **kwargs)
             except httpx.TransportError as e:
-                if attempt == attempts:
+                if attempt == RETRIES or not (retry or isinstance(e, UNSENT)):
                     raise CrmError(f"the CRM could not be reached: {e}") from e
             else:
                 if response.status_code < 500:
                     return self._result(response)
-                if attempt == attempts:
+                if attempt == RETRIES or not retry:
                     raise CrmError(f"the CRM answered {response.status_code} on {method} {path}", response.status_code)
             logger.warning("CRM %s %s failed (attempt %d); retrying", method, path, attempt)
             await asyncio.sleep(delay)
@@ -180,7 +183,8 @@ class CogmentoClient:
     async def upload_document(self, fields: dict[str, Any], filename: str, content: bytes, content_type: str) -> dict[str, Any]:
         """Stores a file as a new document. Posted once, with a longer timeout: the CRM does not keep keys unique, so a
         slow upload posted again would leave two documents under one key. A failure raises instead; the caller runs its
-        whole operation again, which looks the document up by its key first."""
+        whole operation again, which looks the document up by its key first. Only a post that never left (no
+        connection was made) is tried again here."""
         data = {k: (json.dumps(v) if isinstance(v, (dict, list)) else str(v)) for k, v in fields.items() if v is not None}
         payload = await self.request("POST", "documents/", retry=False, timeout=UPLOAD_TIMEOUT, data=data,
                                      files={"file": (filename, content, content_type)})

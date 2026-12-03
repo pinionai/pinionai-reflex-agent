@@ -61,6 +61,12 @@ def _clean(fields: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in fields.items() if v is not None}
 
 
+def _merged_tags(existing: dict[str, Any], tags: list[str]) -> list[str]:
+    """A record's tags (the CRM answers them as {"id", "name"} objects or as names) with `tags` added: in order, once each."""
+    have = [t.get("name") if isinstance(t, dict) else t for t in (existing.get("tags") or [])]
+    return list(dict.fromkeys([*[h for h in have if h], *tags]))
+
+
 # ----- contacts -----
 async def upsert_contact(client: CogmentoClient, key: str, first_name: str, last_name: str = "", email: str | None = None,
                          phone: str | None = None, category: str | None = None, do_not_call: bool | None = None,
@@ -101,8 +107,7 @@ async def upsert_contact(client: CogmentoClient, key: str, first_name: str, last
         elif name_if_placeholder and str(existing.get("first_name") or "").strip().lower() not in PLACEHOLDER_NAMES:
             body.pop("first_name", None); body.pop("last_name", None)
         if (merge_tags or kept_key) and tags is not None:
-            have = [t.get("name") if isinstance(t, dict) else t for t in (existing.get("tags") or [])]
-            body["tags"] = list(dict.fromkeys([*[h for h in have if h], *tags]))
+            body["tags"] = _merged_tags(existing, tags)
         record = await client.update("contact", existing["id"], body)
         return {"id": existing["id"], "created": False, "record": record, **({"kept_key": kept_key} if kept_key else {})}
     record = await client.create("contact", body)
@@ -135,8 +140,7 @@ async def upsert_company(client: CogmentoClient, key: str, name: str, url: str |
         record = await client.create("company", body)
         return {"id": record.get("id"), "created": True, "adopted": False}
     if merge_tags and tags is not None:
-        have = [t.get("name") if isinstance(t, dict) else t for t in (existing.get("tags") or [])]
-        body["tags"] = list(dict.fromkeys([*[h for h in have if h], *tags]))
+        body["tags"] = _merged_tags(existing, tags)
     await client.update("company", existing["id"], body)
     return {"id": existing["id"], "created": False, "adopted": adopted}
 
@@ -432,8 +436,11 @@ async def attach_document(client: CogmentoClient, key: str, url: str, title: str
     key keeps its file and its links unless `replace`; its title and `fields` (a review status) are brought up to date.
     With `skip_unavailable`, a file that is gone (404) or too large is reported as skipped instead of failing, so one
     lost file does not hold back the rest of a record. The upload is posted once: when it fails the operation fails,
-    and run again it finds a document the CRM kept after all by its key instead of storing a second."""
-    existing = await client.find_one("document", "aux_id", key)
+    and run again it finds a document the CRM kept after all by its key instead of storing a second. With `replace`
+    the new file is stored first and every document the key had is deleted after it: a failed upload leaves the old
+    document in place, and a deletion that fails is finished when the operation is run again."""
+    found = await client.find("document", "aux_id", key, limit=10)
+    existing = found[0] if found else None
     if existing and not replace:
         changes = {k: v for k, v in _clean({"title": title, **(fields or {})}).items() if existing.get(k) != v}
         if changes:
@@ -460,9 +467,9 @@ async def attach_document(client: CogmentoClient, key: str, url: str, title: str
         raise CrmError(f"the file is larger than {MAX_DOCUMENT_BYTES // (1024 * 1024)} MB")
     name = filename or urlsplit(url).path.rsplit("/", 1)[-1] or "document"
     content_type = response.headers.get("content-type", "").split(";")[0] or mimetypes.guess_type(name)[0] or "application/octet-stream"
-    if existing:
-        await client.delete("document", existing["id"])
     record = await client.upload_document({"title": title, "aux_id": key, **links, **(fields or {})}, name, content, content_type)
+    for old in found:  # what the key had (with `replace`), now that the new file is stored
+        await client.delete("document", old["id"])
     return {"id": record.get("id"), "created": True}
 
 
