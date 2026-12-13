@@ -61,18 +61,27 @@ def _clean(fields: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in fields.items() if v is not None}
 
 
+def _merged_tags(existing: dict[str, Any], tags: list[str]) -> list[str]:
+    """A record's tags (the CRM answers them as {"id", "name"} objects or as names) with `tags` added: in order, once each."""
+    have = [t.get("name") if isinstance(t, dict) else t for t in (existing.get("tags") or [])]
+    return list(dict.fromkeys([*[h for h in have if h], *tags]))
+
+
 # ----- contacts -----
 async def upsert_contact(client: CogmentoClient, key: str, first_name: str, last_name: str = "", email: str | None = None,
                          phone: str | None = None, category: str | None = None, do_not_call: bool | None = None,
                          do_not_text: bool | None = None, do_not_email: bool | None = None, tags: list[str] | None = None,
-                         fields: dict[str, Any] | None = None, name_if_placeholder: bool = False, merge_tags: bool = False) -> dict[str, Any]:
+                         fields: dict[str, Any] | None = None, name_if_placeholder: bool = False, merge_tags: bool = False,
+                         company_key: str | None = None) -> dict[str, Any]:
     """Creates or updates the contact with this key. A contact without the key but with the same e-mail (then phone) is
     taken over and given the key, so a visitor who later signs up stays one contact — except that a phone key
     (ca:phone:<number>, a lead) never takes over a contact that has a person key (ca:person:<e-mail>, a customer):
     that contact keeps its name and key, gains the tags and fields, and the key is aliased to it for the rest of the
     batch (`kept_key` in the answer). `name_if_placeholder`: an existing name that is not a placeholder ("Anonymous",
     "Caller", …) is kept, so a specialist's edit survives a sync; `merge_tags`: the tags are added to the contact's, not
-    replaced."""
+    replaced. `company_key` makes that company the contact's (a contact has one: the CRM replaces the link); without
+    it the contact's company is left as it is."""
+    company_id = await _require(client, "company", company_key)
     existing = await client.find_one("contact", "aux_id", key)
     if not existing and email:
         existing = await client.find_one("contact", "email", email.lower())
@@ -89,6 +98,8 @@ async def upsert_contact(client: CogmentoClient, key: str, first_name: str, last
         "email": email.lower() if email else None, "phone": phone, "category": category, "do_not_call": do_not_call,
         "do_not_text": do_not_text, "do_not_email": do_not_email, "tags": tags, **(fields or {}), "aux_id": key,
     })
+    if company_id:
+        body["company"] = {"id": company_id}
     if existing:
         if kept_key:
             for k in ("first_name", "last_name", "email", "aux_id"):
@@ -96,12 +107,42 @@ async def upsert_contact(client: CogmentoClient, key: str, first_name: str, last
         elif name_if_placeholder and str(existing.get("first_name") or "").strip().lower() not in PLACEHOLDER_NAMES:
             body.pop("first_name", None); body.pop("last_name", None)
         if (merge_tags or kept_key) and tags is not None:
-            have = [t.get("name") if isinstance(t, dict) else t for t in (existing.get("tags") or [])]
-            body["tags"] = list(dict.fromkeys([*[h for h in have if h], *tags]))
+            body["tags"] = _merged_tags(existing, tags)
         record = await client.update("contact", existing["id"], body)
         return {"id": existing["id"], "created": False, "record": record, **({"kept_key": kept_key} if kept_key else {})}
     record = await client.create("contact", body)
     return {"id": record.get("id"), "created": True, "record": record}
+
+
+# ----- companies -----
+async def upsert_company(client: CogmentoClient, key: str, name: str, url: str | None = None, email: str | None = None,
+                         phone: str | None = None, description: str | None = None, tags: list[str] | None = None,
+                         fields: dict[str, Any] | None = None, merge_tags: bool = False,
+                         adopt_keys: list[str] | None = None) -> dict[str, Any]:
+    """Creates or updates the company with this key (`url` is its website). When no company has the key, one whose key
+    is among `adopt_keys` (the first that names a company) is taken over: it is updated and given this key, and the
+    answer says `adopted` (a lead's company, keyed by its domain, that turns out to be a registered agency's). A
+    company that has the key is never passed over for one to adopt. `merge_tags`: the tags are added to the company's,
+    not replaced. A new company needs a name; an empty one leaves an existing company's name as it is."""
+    existing = await client.find_one("company", "aux_id", key)
+    adopted = False
+    if not existing:
+        for old in ([adopt_keys] if isinstance(adopt_keys, str) else adopt_keys or []):
+            existing = await client.find_one("company", "aux_id", old) if old and old != key else None
+            if existing:
+                adopted = True
+                break
+    if not existing and not name:
+        raise CrmError("a new company needs a name")
+    body = _clean({"name": name or None, "url": url, "email": email, "phone": phone, "description": description, "tags": tags,
+                   **(fields or {}), "aux_id": key})
+    if not existing:
+        record = await client.create("company", body)
+        return {"id": record.get("id"), "created": True, "adopted": False}
+    if merge_tags and tags is not None:
+        body["tags"] = _merged_tags(existing, tags)
+    await client.update("company", existing["id"], body)
+    return {"id": existing["id"], "created": False, "adopted": adopted}
 
 
 # ----- products -----
@@ -116,18 +157,23 @@ async def upsert_product(client: CogmentoClient, sku: str, name: str, list_price
 async def upsert_deal(client: CogmentoClient, key: str, title: str | None = None, contact_key: str | None = None, stage: str | None = None,
                       amount: float | None = None, closed: bool | None = None, close_date: str | None = None,
                       description: str | None = None, tags: list[str] | None = None, fields: dict[str, Any] | None = None,
-                      create: bool = True, other_contact_keys: list[str] | None = None) -> dict[str, Any]:
+                      create: bool = True, other_contact_keys: list[str] | None = None,
+                      company_key: str | None = None) -> dict[str, Any]:
     """Creates or updates the deal with this key; with `create=False` only an existing deal is updated (e.g. closing a
-    customer's interest deal when they buy, if there is one). `other_contact_keys` link more people (a co-buyer)."""
+    customer's interest deal when they buy, if there is one). `other_contact_keys` link more people (a co-buyer);
+    `company_key` sets the deal's company."""
     if not create and not await record_id(client, "deal", key):
         return {"id": None, "created": False, "skipped": True}
     if create and not title:
         raise CrmError("a new deal needs a title")
     contact_ids = [await _require(client, "contact", k) for k in [contact_key, *(other_contact_keys or [])] if k]
+    company_id = await _require(client, "company", company_key)
     body = _clean({"title": title, "stage": stage, "amount": amount, "closed": closed, "close_date": close_date,
                    "description": description, "tags": tags, **(fields or {})})
     if contact_ids:
         body["contacts"] = [{"id": cid} for cid in dict.fromkeys(contact_ids)]
+    if company_id:
+        body["company"] = company_id  # the bare id: the CRM looks a deal's company up by id
     record, created = await client.upsert("deal", "aux_id", key, body)
     return {"id": record.get("id"), "created": created}
 
@@ -383,12 +429,18 @@ async def sync_notes(client: CogmentoClient, record_type: str, key: str, notes: 
 async def attach_document(client: CogmentoClient, key: str, url: str, title: str, filename: str | None = None,
                           contact_key: str | None = None, deal_key: str | None = None, case_key: str | None = None,
                           task_key: str | None = None, replace: bool = False, fields: dict[str, Any] | None = None,
-                          skip_unavailable: bool = False) -> dict[str, Any]:
-    """Copies a file into the CRM as a document linked to the given records. The file is downloaded from `url`, which must
-    be on an allowed host. A document already stored under this key keeps its file unless `replace`; its title and
-    `fields` (a review status) are brought up to date. With `skip_unavailable`, a file that is gone (404) or too large
-    is reported as skipped instead of failing, so one lost file does not hold back the rest of a record."""
-    existing = await client.find_one("document", "aux_id", key)
+                          skip_unavailable: bool = False, company_key: str | None = None) -> dict[str, Any]:
+    """Copies a file into the CRM as a document linked to the given records (contact, deal, case, task, company). The file
+    is downloaded from `url`, which must be on an allowed host, and only once every linked record has been found: a
+    document that arrives before its deal fails without the file being fetched. A document already stored under this
+    key keeps its file and its links unless `replace`; its title and `fields` (a review status) are brought up to date.
+    With `skip_unavailable`, a file that is gone (404) or too large is reported as skipped instead of failing, so one
+    lost file does not hold back the rest of a record. The upload is posted once: when it fails the operation fails,
+    and run again it finds a document the CRM kept after all by its key instead of storing a second. With `replace`
+    the new file is stored first and every document the key had is deleted after it: a failed upload leaves the old
+    document in place, and a deletion that fails is finished when the operation is run again."""
+    found = await client.find("document", "aux_id", key, limit=10)
+    existing = found[0] if found else None
     if existing and not replace:
         changes = {k: v for k, v in _clean({"title": title, **(fields or {})}).items() if existing.get(k) != v}
         if changes:
@@ -397,6 +449,11 @@ async def attach_document(client: CogmentoClient, key: str, url: str, title: str
     host = urlsplit(url).netloc.lower()
     if host not in allowed_file_hosts():
         raise CrmError(f"downloads from {host!r} are not allowed (COGMENTO_FILE_HOSTS)")
+    links: dict[str, Any] = {}
+    for link, k in (("contact", contact_key), ("deal", deal_key), ("case", case_key), ("task", task_key), ("company", company_key)):
+        rid = await _require(client, link, k)
+        if rid:
+            links[link] = rid
     async with httpx.AsyncClient(timeout=60, follow_redirects=False) as http:
         response = await http.get(url)
     if response.status_code == 404 and skip_unavailable:
@@ -410,14 +467,9 @@ async def attach_document(client: CogmentoClient, key: str, url: str, title: str
         raise CrmError(f"the file is larger than {MAX_DOCUMENT_BYTES // (1024 * 1024)} MB")
     name = filename or urlsplit(url).path.rsplit("/", 1)[-1] or "document"
     content_type = response.headers.get("content-type", "").split(";")[0] or mimetypes.guess_type(name)[0] or "application/octet-stream"
-    links: dict[str, Any] = {}
-    for link, rtype, k in (("contact", "contact", contact_key), ("deal", "deal", deal_key), ("case", "case", case_key), ("task", "task", task_key)):
-        rid = await _require(client, rtype, k)
-        if rid:
-            links[link] = rid
-    if existing:
-        await client.delete("document", existing["id"])
     record = await client.upload_document({"title": title, "aux_id": key, **links, **(fields or {})}, name, content, content_type)
+    for old in found:  # what the key had (with `replace`), now that the new file is stored
+        await client.delete("document", old["id"])
     return {"id": record.get("id"), "created": True}
 
 
@@ -574,7 +626,7 @@ async def upsert_call(client: CogmentoClient, key: str, contact_key: str, call_t
 
 # ----- batches -----
 OPERATIONS = {
-    "upsert_contact": upsert_contact, "upsert_product": upsert_product, "upsert_deal": upsert_deal,
+    "upsert_contact": upsert_contact, "upsert_company": upsert_company, "upsert_product": upsert_product, "upsert_deal": upsert_deal,
     "set_deal_products": set_deal_products, "upsert_case": upsert_case, "upsert_task": upsert_task,
     "upsert_event": upsert_event, "update_record": update_record, "add_note": add_note, "sync_notes": sync_notes,
     "attach_document": attach_document, "delete_contact": delete_contact, "log_call": log_call, "upsert_call": upsert_call,
