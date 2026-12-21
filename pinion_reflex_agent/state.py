@@ -13,6 +13,7 @@ from pinionai import AsyncPinionAIClient
 from pinionai.file_type_detection import is_text_file_type
 from pinionai.exceptions import PinionAIConfigurationError, PinionAIError
 from .agent_selection import get_available_agents, merge_agent_capabilities, switch_agent_capabilities
+from .customer_session_gate import RESUME_NEEDS_A_TURN, current_session_uid, has_user_turn, resume_needs_a_turn
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +59,10 @@ class AppState(rx.State):
     customer_auth_type: str = "disabled"
     customer_otp_challenge_id: str = ""
     customer_auth_tab: str = "signin"
+    customer_sign_in_channel: str = "phone"
+    customer_sign_up_channel: str = "phone"
+    live_session_uid: str = ""
+    live_session_needs_a_turn: bool = False
 
     # --- Audio Engine Variable Bindings (STT / TTS) ---
     is_processing_audio: bool = False
@@ -84,6 +89,7 @@ class AppState(rx.State):
             _CLIENTS_BY_TOKEN.pop(token, None)
         else:
             _CLIENTS_BY_TOKEN[token] = client
+        self._sync_resume_gate(client)
 
     def get_url_params(self) -> dict[str, str] | str | None:
         """Extract URL parameters from router query parameters or fallback environment variable."""
@@ -195,6 +201,21 @@ class AppState(rx.State):
         else:
             self.customer_auth_tab = tab
 
+    @staticmethod
+    def _otp_channel(channel: str | list[str]) -> str:
+        if isinstance(channel, list):
+            channel = channel[0] if channel else ""
+        channel = (channel or "").strip().lower()
+        return channel if channel in ("phone", "email") else "phone"
+
+    @rx.event
+    def set_customer_sign_in_channel(self, channel: str | list[str]):
+        self.customer_sign_in_channel = self._otp_channel(channel)
+
+    @rx.event
+    def set_customer_sign_up_channel(self, channel: str | list[str]):
+        self.customer_sign_up_channel = self._otp_channel(channel)
+
     @rx.event
     async def sign_in_customer(self, form_data: dict[str, str]):
         client = self._client
@@ -249,12 +270,21 @@ class AppState(rx.State):
             yield rx.toast.error("Customer authentication is not supported by the current client library.")
             return
         try:
-            self.customer_otp_challenge_id = await client.request_customer_otp(
-                form_data.get("phone", "")
-            )
-            yield rx.toast.info("If the phone number is eligible, a verification code has been sent.")
+            if self._otp_channel(self.customer_sign_in_channel) == "email":
+                self.customer_otp_challenge_id = await client.request_customer_otp(
+                    "",
+                    email=(form_data.get("email") or "").strip(),
+                    channel="email",
+                )
+                notice = "If the email address is eligible, a verification code has been sent."
+            else:
+                self.customer_otp_challenge_id = await client.request_customer_otp(
+                    form_data.get("phone", "")
+                )
+                notice = "If the phone number is eligible, a verification code has been sent."
+            yield rx.toast.info(notice)
         except Exception as e:
-            yield rx.toast.error(f"Could not request phone sign-in: {e}")
+            yield rx.toast.error(f"Could not request a verification code: {e}")
 
     @rx.event
     async def register_customer_otp(self, form_data: dict[str, str]):
@@ -266,14 +296,22 @@ class AppState(rx.State):
             yield rx.toast.error("Customer registration is not supported by the current client library.")
             return
         try:
+            registration = {
+                "first_name": form_data.get("first_name", ""),
+                "last_name": form_data.get("last_name", ""),
+            }
+            email = (form_data.get("email") or "").strip()
+            if email:
+                registration["email"] = email
+            if self._otp_channel(self.customer_sign_up_channel) == "email":
+                registration["channel"] = "email"
             self.customer_otp_challenge_id = await client.register_customer_otp(
                 form_data.get("phone", ""),
-                first_name=form_data.get("first_name", ""),
-                last_name=form_data.get("last_name", ""),
+                **registration,
             )
             yield rx.toast.info("Verification code has been sent.")
         except Exception as e:
-            yield rx.toast.error(f"Could not register phone: {e}")
+            yield rx.toast.error(f"Could not sign up: {e}")
 
     @rx.event
     async def verify_customer_otp(self, form_data: dict[str, str]):
@@ -295,7 +333,7 @@ class AppState(rx.State):
                 self.customer_sessions = await client.list_customer_sessions()
             yield rx.toast.success("Signed in. This active conversation is linked to your account.")
         except Exception as e:
-            yield rx.toast.error(f"Could not verify phone sign-in: {e}")
+            yield rx.toast.error(f"Could not verify the code: {e}")
 
     @rx.event
     def reset_customer_otp(self):
@@ -323,6 +361,9 @@ class AppState(rx.State):
             return
         if not hasattr(current_client, "resume_customer_session"):
             yield rx.toast.error("Resuming customer sessions is not supported by the current client library.")
+            return
+        if resume_needs_a_turn(current_client, session_uid):
+            yield rx.toast.info(RESUME_NEEDS_A_TURN)
             return
         try:
             resumed_client = await current_client.resume_customer_session(session_uid)
@@ -639,6 +680,13 @@ class AppState(rx.State):
             }
             for m in client.get_chat_messages_for_display()
         ]
+        self._sync_resume_gate(client)
+
+    def _sync_resume_gate(self, client: AsyncPinionAIClient | None) -> None:
+        """Remember whether Resume on the live session has to wait for a user message."""
+        uid = current_session_uid(client)
+        self.live_session_uid = uid
+        self.live_session_needs_a_turn = bool(uid) and not has_user_turn(client)
 
     def sync_agent_ui_variables(self):
         """Extracts dynamic presentation keys directly from the active Pinion Client layout dictionary."""

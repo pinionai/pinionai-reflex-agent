@@ -3,6 +3,7 @@ import os
 import reflex as rx
 from pinionai import AsyncPinionAIClient
 
+from .customer_session_gate import RESUME_NEEDS_A_TURN
 from .state import AppState
 
 
@@ -446,11 +447,17 @@ def render_customer_session(session: dict[str, str]) -> rx.Component:
             font_weight="bold",
         ),
         rx.text(session["summary"], size="1", color="gray"),
+        rx.cond(
+            (session["uid"] == AppState.live_session_uid) & AppState.live_session_needs_a_turn,
+            rx.text(RESUME_NEEDS_A_TURN, size="1", color="gray"),
+            rx.fragment(),
+        ),
         rx.button(
             "Resume",
             on_click=AppState.resume_customer_session(session["uid"]),
             size="1",
             variant="outline",
+            disabled=(session["uid"] == AppState.live_session_uid) & AppState.live_session_needs_a_turn,
         ),
         width="100%",
         align_items="start",
@@ -531,6 +538,12 @@ def customer_session_panel() -> rx.Component:
                                         required=True,
                                     ),
                                     rx.input(
+                                        name="email",
+                                        type="email",
+                                        placeholder="Email (name@example.com)",
+                                        required=True,
+                                    ),
+                                    rx.input(
                                         name="first_name",
                                         placeholder="First name",
                                     ),
@@ -538,7 +551,16 @@ def customer_session_panel() -> rx.Component:
                                         name="last_name",
                                         placeholder="Last name",
                                     ),
-                                    rx.button("Sign up with phone", type="submit", width="100%"),
+                                    rx.text("Send code by", size="1"),
+                                    rx.segmented_control.root(
+                                        rx.segmented_control.item("Phone", value="phone"),
+                                        rx.segmented_control.item("Email", value="email"),
+                                        value=AppState.customer_sign_up_channel,
+                                        on_change=AppState.set_customer_sign_up_channel,
+                                        size="1",
+                                        width="100%",
+                                    ),
+                                    rx.button("Sign up", type="submit", width="100%"),
                                     width="100%",
                                     spacing="2",
                                 ),
@@ -546,20 +568,52 @@ def customer_session_panel() -> rx.Component:
                                 reset_on_submit=True,
                                 width="100%",
                             ),
-                            rx.form(
-                                rx.vstack(
-                                    rx.input(
-                                        name="phone",
-                                        placeholder="Saved phone number (+15551234567)",
-                                        required=True,
-                                    ),
-                                    rx.button("Send verification code", type="submit", width="100%"),
+                            rx.vstack(
+                                rx.text("Sign in with", size="1"),
+                                rx.segmented_control.root(
+                                    rx.segmented_control.item("Phone", value="phone"),
+                                    rx.segmented_control.item("Email", value="email"),
+                                    value=AppState.customer_sign_in_channel,
+                                    on_change=AppState.set_customer_sign_in_channel,
+                                    size="1",
                                     width="100%",
-                                    spacing="2",
                                 ),
-                                on_submit=AppState.request_customer_otp,
-                                reset_on_submit=True,
+                                rx.cond(
+                                    AppState.customer_sign_in_channel == "email",
+                                    rx.form(
+                                        rx.vstack(
+                                            rx.input(
+                                                name="email",
+                                                type="email",
+                                                placeholder="Saved email (name@example.com)",
+                                                required=True,
+                                            ),
+                                            rx.button("Send verification code", type="submit", width="100%"),
+                                            width="100%",
+                                            spacing="2",
+                                        ),
+                                        on_submit=AppState.request_customer_otp,
+                                        reset_on_submit=True,
+                                        width="100%",
+                                    ),
+                                    rx.form(
+                                        rx.vstack(
+                                            rx.input(
+                                                name="phone",
+                                                placeholder="Saved phone number (+15551234567)",
+                                                required=True,
+                                            ),
+                                            rx.button("Send verification code", type="submit", width="100%"),
+                                            width="100%",
+                                            spacing="2",
+                                        ),
+                                        on_submit=AppState.request_customer_otp,
+                                        reset_on_submit=True,
+                                        width="100%",
+                                    ),
+                                ),
                                 width="100%",
+                                spacing="2",
                             ),
                         ),
                         width="100%",

@@ -613,6 +613,40 @@ class TestUrlParamsSupport(unittest.IsolatedAsyncioTestCase):
         old_client.close.assert_awaited_once()
         self.assertEqual(len(events), 1)
 
+    async def test_resume_of_the_current_session_waits_for_a_user_turn(self):
+        client = MagicMock()
+        client._session_id = "s-now"
+        client.chat_messages = [{"role": "assistant", "content": "How can I help?"}]
+        client.resume_customer_session = AsyncMock()
+        self.state._client = client
+
+        events = [ev async for ev in self.state.resume_customer_session("s-now")]
+        client.resume_customer_session.assert_not_awaited()
+        self.assertEqual(len(events), 1)
+        self.assertTrue(self.state.live_session_needs_a_turn)
+        self.assertIs(self.state._client, client)
+
+    async def test_resume_of_another_session_still_runs_before_a_turn(self):
+        client = MagicMock()
+        client._session_id = "s-now"
+        client.chat_messages = []
+        client.end_grpc_chat_session = AsyncMock()
+        client.close = AsyncMock()
+        resumed = MagicMock()
+        resumed._customer_access_token = "tok"
+        resumed._session_id = "s-old"
+        resumed.var = {}
+        resumed.chat_messages = [{"role": "user", "content": "Hello"}]
+        resumed.get_chat_messages_for_display.return_value = []
+        resumed.list_customer_sessions = AsyncMock(return_value=[])
+        client.resume_customer_session = AsyncMock(return_value=resumed)
+        self.state._client = client
+
+        events = [ev async for ev in self.state.resume_customer_session("s-old")]
+        client.resume_customer_session.assert_awaited_once_with("s-old")
+        self.assertIs(self.state._client, resumed)
+        self.assertEqual(len(events), 1)
+
     async def test_sign_out_clears_the_sign_in_when_the_api_rejects_the_token(self):
         mock_client = MagicMock()
         mock_client._customer_access_token = "expired"
@@ -664,6 +698,52 @@ class TestUrlParamsSupport(unittest.IsolatedAsyncioTestCase):
 
         self.state.set_customer_auth_tab("signup")
         self.assertEqual(self.state.customer_auth_tab, "signup")
+
+    async def test_customer_otp_sends_the_code_by_the_selected_pathway(self):
+        mock_client = MagicMock()
+        mock_client.request_customer_otp = AsyncMock(return_value="chall_email")
+        mock_client.register_customer_otp = AsyncMock(return_value="chall_reg")
+        self.state._client = mock_client
+
+        self.state.customer_sign_in_channel = "email"
+        events = [ev async for ev in self.state.request_customer_otp({"email": "Ada@Example.com"})]
+        self.assertEqual(self.state.customer_otp_challenge_id, "chall_email")
+        mock_client.request_customer_otp.assert_awaited_once_with(
+            "", email="Ada@Example.com", channel="email"
+        )
+        self.assertEqual(len(events), 1)
+
+        self.state.customer_sign_up_channel = "phone"
+        events = [ev async for ev in self.state.register_customer_otp({
+            "phone": "+15551234567",
+            "email": "ada@example.com",
+            "first_name": "A",
+            "last_name": "B",
+        })]
+        mock_client.register_customer_otp.assert_awaited_once_with(
+            "+15551234567",
+            first_name="A",
+            last_name="B",
+            email="ada@example.com",
+        )
+
+        mock_client.register_customer_otp.reset_mock()
+        mock_client.register_customer_otp.return_value = "chall_email_reg"
+        self.state.customer_sign_up_channel = "email"
+        events = [ev async for ev in self.state.register_customer_otp({
+            "phone": "+15551234567",
+            "email": "ada@example.com",
+            "first_name": "A",
+            "last_name": "B",
+        })]
+        self.assertEqual(self.state.customer_otp_challenge_id, "chall_email_reg")
+        mock_client.register_customer_otp.assert_awaited_once_with(
+            "+15551234567",
+            first_name="A",
+            last_name="B",
+            email="ada@example.com",
+            channel="email",
+        )
 
     def test_customer_session_panel_renders(self):
         """Verify customer_session_panel component builds without error."""
