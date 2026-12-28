@@ -320,7 +320,7 @@ pathable==0.6.0
     # via jsonschema-path
 phonenumbers==9.0.46
     # via pinionai
-pinionai==0.6.6
+pinionai==0.6.7
     # via -r requirements.in
 platformdirs==4.16.0
     # via
