@@ -318,7 +318,9 @@ paramiko==5.1.0
     # via pinionai
 pathable==0.6.0
     # via jsonschema-path
-pinionai==0.6.5
+phonenumbers==9.0.46
+    # via pinionai
+pinionai==0.6.6
     # via -r requirements.in
 platformdirs==4.16.0
     # via
